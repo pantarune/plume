@@ -71,6 +71,7 @@ import "@m3e/icons/outlined/visibility";
 import "@m3e/icons/outlined/send";
 import "@m3e/icons/outlined/celebration";
 import "@m3e/icons/outlined/contrast";
+import "@m3e/icons/outlined/logout";
 
 // Small bridge so the Rust side can show snackbars without its own JS glue.
 window.plumeSnackbar = (message, action, onAction) => {

@@ -4,7 +4,7 @@ use leptos::prelude::*;
 use leptos_router::components::A;
 use leptos_router::hooks::use_navigate;
 
-use crate::data::{Art, ME, Post, Store, compact, full_time, next_shape, relative_time, user};
+use crate::data::{Art, Post, Reaction, Store, compact, full_time, next_shape, relative_time, user};
 use crate::state::{Clock, ComposeMode, ComposeState};
 use crate::ui::{Avatar, Verified, copy_to_clipboard, from_interactive, origin, rich_text, snackbar, snackbar_action, uid};
 
@@ -91,9 +91,9 @@ pub fn PostCard(post: Post, #[prop(optional)] focused: bool, #[prop(optional)] t
         }
     };
 
-    let replying_to = post.reply_to.and_then(|id| store.get(id)).and_then(|p| user(p.author));
+    let replying_to = post.reply_to_handle;
     let quoted = post.quote_of.and_then(|id| store.get(id));
-    let mine = post.author == ME;
+    let mine = post.author == store.session.handle_untracked();
     let handle = author.handle;
     let post_id = post.id;
 
@@ -176,8 +176,8 @@ pub fn PostCard(post: Post, #[prop(optional)] focused: bool, #[prop(optional)] t
                         </m3e-menu-item>
                     </m3e-menu>
                 </div>
-                {replying_to.map(|u| view! {
-                    <div class="replying muted">"Replying to " <A href=crate::ui::href(&format!("/{}", u.handle)) attr:class="mention">"@" {u.handle}</A></div>
+                {replying_to.map(|h| view! {
+                    <div class="replying muted">"Replying to " <A href=crate::ui::href(&format!("/{h}")) attr:class="mention">"@" {h}</A></div>
                 })}
                 <div class="post-text">{rich_text(&text)}</div>
                 {art.map(|a| view! { <ArtMedia art=a /> })}
@@ -245,35 +245,37 @@ pub fn ActionBar(post: Post) -> impl IntoView {
 
     // M3E toggle buttons flip their own `selected` state on click and then fire `change`,
     // so we read the new state from the element instead of flipping it ourselves.
-    let toggle_like = move |ev: web_sys::Event| {
-        let on = toggled_on(&ev);
-        if on == post.liked.get_untracked() {
-            return;
-        }
-        post.liked.set(on);
-        post.likes.update(|n| *n = if on { *n + 1 } else { n.saturating_sub(1) });
+    let store = expect_context::<Store>();
+    let toggle_like = {
+        let post = post.clone();
+        move |ev: web_sys::Event| store.react(&post, Reaction::Like, toggled_on(&ev))
     };
-    let toggle_repost = move |_| {
-        let on = !post.reposted.get_untracked();
-        post.reposted.set(on);
-        post.reposts.update(|n| *n = if on { *n + 1 } else { n.saturating_sub(1) });
-        if on {
-            snackbar("Reposted");
+    let toggle_repost = {
+        let post = post.clone();
+        move |_| {
+            let on = !post.reposted.get_untracked();
+            store.react(&post, Reaction::Repost, on);
+            if on {
+                snackbar("Reposted");
+            }
         }
     };
-    let toggle_bookmark = move |ev: web_sys::Event| {
-        let on = toggled_on(&ev);
-        if on == post.bookmarked.get_untracked() {
-            return;
-        }
-        post.bookmarked.set(on);
-        if on {
-            let navigate = navigate.clone();
-            snackbar_action("Added to your Bookmarks", "View", move || {
-                navigate("/bookmarks", Default::default())
-            });
-        } else {
-            snackbar("Removed from your Bookmarks");
+    let toggle_bookmark = {
+        let post = post.clone();
+        move |ev: web_sys::Event| {
+            let on = toggled_on(&ev);
+            if on == post.bookmarked.get_untracked() {
+                return;
+            }
+            store.react(&post, Reaction::Bookmark, on);
+            if on {
+                let navigate = navigate.clone();
+                snackbar_action("Added to your Bookmarks", "View", move || {
+                    navigate("/bookmarks", Default::default())
+                });
+            } else {
+                snackbar("Removed from your Bookmarks");
+            }
         }
     };
     let share = move |_| {

@@ -3,11 +3,9 @@
 use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
 
-use crate::data::{Art, ME, Store, me};
+use crate::data::{Art, MAX_CHARS, Store};
 use crate::post::QuoteCard;
 use crate::ui::{Avatar, snackbar, snackbar_action, uid};
-
-pub const MAX_CHARS: usize = 280;
 
 const ART_SETS: &[[&str; 3]] = &[
     ["sunny", "pill", "gem"],
@@ -32,6 +30,7 @@ pub fn Composer(
     let art_i = StoredValue::new(0usize);
     let focused = RwSignal::new(autofocus);
     let textarea_id = uid("compose");
+    let sending = RwSignal::new(false);
 
     let len = move || text.with(|t| t.chars().count());
     let valid = move || {
@@ -42,29 +41,41 @@ pub fn Composer(
     let tid = textarea_id.clone();
     let submit = move || {
         let tid = tid.clone();
-        if !valid() {
+        if !valid() || sending.get_untracked() {
             return;
         }
         let body = text.get_untracked().trim().to_string();
-        let id = store.publish(body, reply_to, quote_of, art.get_untracked());
-        text.set(String::new());
-        art.set(None);
-        // Let m3e-textarea-autosize shrink the now-empty field.
-        if let Some(el) = document().get_element_by_id(&tid) {
-            if let Ok(ev) = web_sys::Event::new("input") {
-                let _ = el.dispatch_event(&ev);
-            }
-        }
         let navigate = navigate.clone();
-        let msg = if reply_to.is_some() {
-            "Your reply was sent"
-        } else {
-            "Your post was sent"
-        };
-        snackbar_action(msg, "View", move || navigate(&format!("/{ME}/status/{id}"), Default::default()));
-        if let Some(cb) = on_posted {
-            cb.run(id);
-        }
+        sending.set(true);
+        leptos::task::spawn_local(async move {
+            let result = store.publish(body, reply_to, quote_of, art.get_untracked()).await;
+            sending.set(false);
+            let id = match result {
+                Ok(id) => id,
+                Err(e) => {
+                    snackbar(&e);
+                    return;
+                }
+            };
+            text.set(String::new());
+            art.set(None);
+            // Let m3e-textarea-autosize shrink the now-empty field.
+            if let Some(el) = document().get_element_by_id(&tid) {
+                if let Ok(ev) = web_sys::Event::new("input") {
+                    let _ = el.dispatch_event(&ev);
+                }
+            }
+            let me = store.session.handle_untracked();
+            let msg = if reply_to.is_some() {
+                "Your reply was sent"
+            } else {
+                "Your post was sent"
+            };
+            snackbar_action(msg, "View", move || navigate(&format!("/{me}/status/{id}"), Default::default()));
+            if let Some(cb) = on_posted {
+                cb.run(id);
+            }
+        });
     };
     let submit_click = {
         let submit = submit.clone();
@@ -110,7 +121,7 @@ pub fn Composer(
 
     view! {
         <div class="composer" class:in-dialog=in_dialog class:compact=move || compact_reply && !focused.get() && text.with(String::is_empty)>
-            <div class="composer-avatar"><Avatar user=me() size=40 /></div>
+            <div class="composer-avatar">{move || store.session.user.get().map(|u| view! { <Avatar user=u size=40 /> })}</div>
             <div class="composer-main">
                 <textarea
                     id=textarea_id.clone()
@@ -167,7 +178,7 @@ pub fn Composer(
                                 </m3e-circular-progress-indicator>
                             </div>
                         </Show>
-                        <m3e-button variant="filled" disabled=move || !valid() on:click=submit_click>
+                        <m3e-button variant="filled" disabled=move || !valid() || sending.get() on:click=submit_click>
                             {button_label}
                         </m3e-button>
                     </div>

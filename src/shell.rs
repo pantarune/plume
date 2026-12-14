@@ -5,23 +5,29 @@ use leptos_router::components::{A, Route, Router, Routes};
 use leptos_router::hooks::{use_location, use_navigate};
 use leptos_router::path;
 
+use crate::auth::AuthPage;
 use crate::composer::Composer;
-use crate::data::{ME, Store, TRENDS, ThemePrefs, USERS, user};
+use crate::data::{BACKEND, Store, TRENDS, ThemePrefs, find_people, user};
 use crate::pages::*;
 use crate::state::{Booted, COMPOSE_DIALOG, Clock, ComposeMode, ComposeState};
-use crate::ui::{Avatar, BASE, Verified, app_path, listen, snackbar};
+use crate::ui::{Avatar, BASE, Verified, app_path, href, listen, snackbar};
 
 #[component]
 pub fn App() -> impl IntoView {
     let theme = ThemePrefs::load();
     provide_context(theme);
-    provide_context(Store::new());
+    let store = Store::new();
+    provide_context(store);
     provide_context(Clock::start());
     provide_context(ComposeState::new());
     let booted = Booted(RwSignal::new(false));
     provide_context(booted);
-    set_timeout(move || booted.0.set(true), std::time::Duration::from_millis(1100));
+    if !BACKEND {
+        // Demo mode: pretend the timeline took a moment to load, to show the loading indicator.
+        set_timeout(move || booted.0.set(true), std::time::Duration::from_millis(1100));
+    }
 
+    let session = store.session;
     view! {
         <m3e-theme
             color=move || theme.seed.get()
@@ -30,14 +36,28 @@ pub fn App() -> impl IntoView {
             motion=move || theme.motion.get()
         >
             <Router base=BASE>
-                <Shell />
+                {move || {
+                    if !session.ready.get() {
+                        view! {
+                            <div class="splash">
+                                <m3e-loading-indicator variant="contained" aria-label="Loading Plume"></m3e-loading-indicator>
+                            </div>
+                        }
+                            .into_any()
+                    } else if session.user.with(Option::is_none) {
+                        view! { <AuthPage /> }.into_any()
+                    } else {
+                        view! { <Shell /> }.into_any()
+                    }
+                }}
             </Router>
         </m3e-theme>
     }
 }
 
 struct NavDest {
-    path: &'static str,
+    /// `None` = the signed-in user's profile.
+    path: Option<&'static str>,
     label: &'static str,
     icon: &'static str,
     mobile: bool,
@@ -45,43 +65,43 @@ struct NavDest {
 
 const DESTS: &[NavDest] = &[
     NavDest {
-        path: "/",
+        path: Some("/"),
         label: "Home",
         icon: "home",
         mobile: true,
     },
     NavDest {
-        path: "/explore",
+        path: Some("/explore"),
         label: "Explore",
         icon: "search",
         mobile: true,
     },
     NavDest {
-        path: "/notifications",
+        path: Some("/notifications"),
         label: "Notifications",
         icon: "notifications",
         mobile: true,
     },
     NavDest {
-        path: "/messages",
+        path: Some("/messages"),
         label: "Messages",
         icon: "mail",
         mobile: true,
     },
     NavDest {
-        path: "/bookmarks",
+        path: Some("/bookmarks"),
         label: "Bookmarks",
         icon: "bookmark",
         mobile: false,
     },
     NavDest {
-        path: "/plumedev",
+        path: None,
         label: "Profile",
         icon: "person",
         mobile: true,
     },
     NavDest {
-        path: "/settings",
+        path: Some("/settings"),
         label: "Settings",
         icon: "settings",
         mobile: false,
@@ -93,9 +113,11 @@ fn Shell() -> impl IntoView {
     let location = use_location();
     let navigate = use_navigate();
     let compose = expect_context::<ComposeState>();
+    let store = expect_context::<Store>();
 
     let pathname = location.pathname;
-    let active = move |p: &'static str| {
+    let dest_path = move |d: &NavDest| d.path.map(str::to_string).unwrap_or_else(|| format!("/{}", store.session.handle()));
+    let active = move |p: String| {
         pathname.with(|full| {
             let cur = app_path(full);
             if p == "/" {
@@ -120,7 +142,10 @@ fn Shell() -> impl IntoView {
         move |d: &'static NavDest| {
             let navigate = navigate.clone();
             view! {
-                <m3e-nav-item selected=move || active(d.path) on:click=move |_| navigate(d.path, Default::default())>
+                <m3e-nav-item
+                    selected=move || active(dest_path(d))
+                    on:click=move |_| navigate(&dest_path(d), Default::default())
+                >
                     <m3e-icon slot="icon" name=d.icon></m3e-icon>
                     <m3e-icon slot="selected-icon" name=d.icon filled></m3e-icon>
                     {d.label}
@@ -202,10 +227,13 @@ fn ComposeDialog() -> impl IntoView {
                     let on_posted = Callback::new(move |_| compose.close());
                     match compose.mode.get() {
                         Some(ComposeMode::New) => view! { <Composer autofocus=true in_dialog=true on_posted=on_posted /> }.into_any(),
-                        Some(ComposeMode::Reply(id)) => view! {
-                            {store.get(id).map(|p| view! { <div class="dialog-context no-open"><crate::post::QuoteCard post=p /></div> })}
-                            <Composer reply_to=id autofocus=true in_dialog=true on_posted=on_posted />
-                        }.into_any(),
+                        Some(ComposeMode::Reply(id)) => {
+                            view! {
+                                {store.get(id).map(|p| view! { <div class="dialog-context no-open"><crate::post::QuoteCard post=p /></div> })}
+                                <Composer reply_to=id autofocus=true in_dialog=true on_posted=on_posted />
+                            }
+                                .into_any()
+                        }
                         Some(ComposeMode::Quote(id)) => view! { <Composer quote_of=id autofocus=true in_dialog=true on_posted=on_posted /> }.into_any(),
                         None => ().into_any(),
                     }
@@ -228,12 +256,11 @@ fn Sidebar() -> impl IntoView {
             navigate(&format!("/explore?q={}", js_sys::encode_uri_component(&q)), Default::default());
         }
     };
-    let suggestions: Vec<_> = USERS
-        .iter()
-        .filter(|u| u.handle != ME)
-        .filter(|u| !["gbj", "materialdesign", "niri_tips"].contains(&u.handle))
-        .take(3)
-        .collect();
+    // Captured once per session, so following someone doesn't make them vanish from the list.
+    let suggestions = LocalResource::new(move || {
+        store.session.user.track();
+        find_people(String::new())
+    });
 
     view! {
         <aside class="sidebar">
@@ -254,9 +281,9 @@ fn Sidebar() -> impl IntoView {
                     .iter()
                     .take(4)
                     .map(|(ctx, name, count)| {
-                        let href = format!("/explore?q={}", js_sys::encode_uri_component(name));
+                        let link = format!("/explore?q={}", js_sys::encode_uri_component(name));
                         view! {
-                            <A href=crate::ui::href(&href) attr:class="trend">
+                            <A href=href(&link) attr:class="trend">
                                 <span class="muted small">{*ctx}</span>
                                 <span class="trend-name">{*name}</span>
                                 <span class="muted small">{*count}</span>
@@ -264,44 +291,59 @@ fn Sidebar() -> impl IntoView {
                         }
                     })
                     .collect_view()}
-                <A href=crate::ui::href("/explore") attr:class="side-more">"Show more"</A>
+                <A href=href("/explore") attr:class="side-more">
+                    "Show more"
+                </A>
             </section>
 
             <section class="side-card">
                 <h2>"Who to follow"</h2>
-                {suggestions
-                    .into_iter()
-                    .map(|u| {
-                        let handle = u.handle;
-                        let following = move || store.is_following(handle);
-                        view! {
-                            <div class="who">
-                                <A href=crate::ui::href(&format!("/{handle}")) attr:class="who-link">
-                                    <Avatar user=u size=40 />
-                                    <span class="who-text">
-                                        <span class="name-row"><span class="name">{u.name}</span><Verified user=u /></span>
-                                        <span class="muted">"@" {handle}</span>
-                                    </span>
-                                </A>
-                                <m3e-button
-                                    size="small"
-                                    variant=move || if following() { "outlined" } else { "filled" }
-                                    on:click=move |_| {
-                                        let now = store.toggle_follow(handle);
-                                        if now { snackbar(&format!("You followed @{handle}")); }
-                                    }
-                                >
-                                    {move || if following() { "Following" } else { "Follow" }}
-                                </m3e-button>
-                            </div>
-                        }
-                    })
-                    .collect_view()}
+                <Suspense fallback=|| view! { <div class="side-loading"><m3e-loading-indicator></m3e-loading-indicator></div> }>
+                    {move || {
+                        suggestions
+                            .get()
+                            .map(|list| {
+                                if list.is_empty() {
+                                    return view! { <p class="muted side-empty">"You're following everyone. Nice."</p> }.into_any();
+                                }
+                                list.into_iter()
+                                    .map(|u| {
+                                        let handle = u.handle;
+                                        let following = move || store.is_following(handle);
+                                        view! {
+                                            <div class="who">
+                                                <A href=href(&format!("/{handle}")) attr:class="who-link">
+                                                    <Avatar user=u size=40 />
+                                                    <span class="who-text">
+                                                        <span class="name-row">
+                                                            <span class="name">{u.name}</span>
+                                                            <Verified user=u />
+                                                        </span>
+                                                        <span class="muted">"@" {handle}</span>
+                                                    </span>
+                                                </A>
+                                                <m3e-button
+                                                    size="small"
+                                                    variant=move || if following() { "outlined" } else { "filled" }
+                                                    on:click=move |_| {
+                                                        if store.toggle_follow(handle) {
+                                                            snackbar(&format!("You followed @{handle}"));
+                                                        }
+                                                    }
+                                                >
+                                                    {move || if following() { "Following" } else { "Follow" }}
+                                                </m3e-button>
+                                            </div>
+                                        }
+                                    })
+                                    .collect_view()
+                                    .into_any()
+                            })
+                    }}
+                </Suspense>
             </section>
 
-            <footer class="side-footer muted small">
-                "Plume · built with Leptos + M3E · a demo, not affiliated with X"
-            </footer>
+            <footer class="side-footer muted small">"Plume · built with Leptos + M3E · not affiliated with X"</footer>
         </aside>
     }
 }

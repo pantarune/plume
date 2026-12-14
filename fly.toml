@@ -1,0 +1,33 @@
+# Fly.io config for the Plume backend. `fly launch --no-deploy` fills in the app name and region.
+# The SQLite database lives on the `plume_data` volume, so run a single machine.
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8080"
+  SITE_ROOT = "/app/dist"
+  DATABASE_URL = "sqlite:///data/plume.db"
+
+[[mounts]]
+  source = "plume_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Sleep when idle and wake on the next request (keeps it inside the free allowance).
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    path = "/"
+    timeout = "5s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

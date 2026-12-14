@@ -1,15 +1,24 @@
 //! Routed pages.
 
 use leptos::prelude::*;
+use leptos::task::spawn_local;
 use leptos_router::NavigateOptions;
 use leptos_router::components::A;
 use leptos_router::hooks::{use_navigate, use_params_map, use_query_map};
 
 use crate::composer::Composer;
-use crate::data::{ME, NOTICES, Post, SEEDS, Store, TRENDS, ThemePrefs, USERS, compact, me, user};
+use crate::data::{BACKEND, Post, SEEDS, Store, TRENDS, ThemePrefs, compact, find_people, load_notices, load_profile};
 use crate::post::{Feed, PostCard};
 use crate::state::Booted;
 use crate::ui::{Avatar, EmptyState, PageHeader, Verified, snackbar};
+
+/// A promise-based sleep, for demo-mode pauses.
+async fn gloo_sleep(ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+}
 
 fn by_newest(mut v: Vec<Post>) -> Vec<Post> {
     v.sort_by(|a, b| b.created.total_cmp(&a.created));
@@ -34,13 +43,27 @@ pub fn Home() -> impl IntoView {
     let tab = RwSignal::new(0u8);
     let loading_more = RwSignal::new(false);
 
+    // Backend: (re)load the selected feed into the cache.
+    Effect::new(move |_| {
+        let kind = if tab.get() == 1 { "following" } else { "for_you" };
+        spawn_local(async move {
+            if let Err(e) = store.fetch(kind, None).await {
+                snackbar(&e);
+            }
+            if BACKEND {
+                booted.0.set(true);
+            }
+        });
+    });
+
     let posts = Signal::derive(move || {
         let following = tab.get() == 1;
+        let me = store.session.handle();
         store.following.with(|f| {
             by_newest(store.posts.with(|ps| {
                 ps.iter()
                     .filter(|p| p.reply_to.is_none())
-                    .filter(|p| !following || p.author == ME || f.contains(p.author))
+                    .filter(|p| !following || p.author == me || f.contains(p.author))
                     .cloned()
                     .collect()
             }))
@@ -52,13 +75,16 @@ pub fn Home() -> impl IntoView {
             return;
         }
         loading_more.set(true);
-        set_timeout(
-            move || {
-                store.load_older();
-                loading_more.set(false);
-            },
-            std::time::Duration::from_millis(1300),
-        );
+        spawn_local(async move {
+            if !BACKEND {
+                // Demo mode: a short pause so the loading indicator is visible.
+                gloo_sleep(1300).await;
+            }
+            if let Err(e) = store.load_older().await {
+                snackbar(&e);
+            }
+            loading_more.set(false);
+        });
     };
 
     view! {
@@ -148,17 +174,31 @@ pub fn Explore() -> impl IntoView {
                 .collect()
         }))
     });
-    let people = move || {
-        let needle = q.get().to_lowercase();
-        let needle = needle.trim_start_matches('@').to_string();
-        if needle.is_empty() || needle.starts_with('#') {
-            return vec![];
+    // Backend: search the server and merge results into the cache.
+    let searching = RwSignal::new(false);
+    Effect::new(move |_| {
+        let query = q.get();
+        if query.is_empty() || !BACKEND {
+            return;
         }
-        USERS
-            .iter()
-            .filter(|u| u.handle.contains(&needle) || u.name.to_lowercase().contains(&needle))
-            .collect::<Vec<_>>()
-    };
+        searching.set(true);
+        spawn_local(async move {
+            if let Err(e) = store.fetch("search", Some(query)).await {
+                snackbar(&e);
+            }
+            searching.set(false);
+        });
+    });
+    let people = LocalResource::new(move || {
+        let needle = q.get().trim().to_lowercase();
+        async move {
+            if needle.trim_start_matches('@').is_empty() || needle.starts_with('#') {
+                vec![]
+            } else {
+                find_people(needle).await
+            }
+        }
+    });
 
     let chips = TOPICS
         .iter()
@@ -213,7 +253,7 @@ pub fn Explore() -> impl IntoView {
             }
         >
             {move || {
-                let ppl = people();
+                let ppl = people.get().unwrap_or_default();
                 (!ppl.is_empty()).then(|| view! {
                     <section class="people">
                         <h2 class="section-title">"People"</h2>
@@ -224,7 +264,9 @@ pub fn Explore() -> impl IntoView {
             <Show
                 when=move || !results.with(Vec::is_empty)
                 fallback=move || view! {
-                    <EmptyState shape="ghost-ish" icon="search" title=format!("No results for “{}”", q.get()) body="Try searching for something else, like #rustlang or shapes." />
+                    <Show when=move || !searching.get() fallback=|| view! { <Loading label="Searching" /> }>
+                        <EmptyState shape="ghost-ish" icon="search" title=format!("No results for “{}”", q.get()) body="Try searching for something else, like #rustlang or shapes." />
+                    </Show>
                 }
             >
                 <h2 class="section-title">"Posts"</h2>
@@ -249,7 +291,7 @@ fn PersonRow(user: &'static crate::data::User) -> impl IntoView {
                     <span class="person-bio">{user.bio}</span>
                 </span>
             </A>
-            {(handle != ME).then(|| view! {
+            {(handle != store.session.handle_untracked()).then(|| view! {
                 <m3e-button size="small" variant=move || if following() { "outlined" } else { "filled" } on:click=move |_| { store.toggle_follow(handle); }>
                     {move || if following() { "Following" } else { "Follow" }}
                 </m3e-button>
@@ -265,28 +307,51 @@ pub fn Notifications() -> impl IntoView {
     let store = expect_context::<Store>();
     let navigate = use_navigate();
     let tab = RwSignal::new(0u8);
+    let notices = LocalResource::new(move || load_notices(store));
 
     let list = move || {
         let mentions_only = tab.get() == 1;
-        NOTICES
-            .iter()
+        let items = match notices.get() {
+            None => return view! { <Loading label="Loading notifications" /> }.into_any(),
+            Some(Err(e)) => {
+                return view! { <EmptyState shape="ghost-ish" icon="notifications" title="Couldn't load notifications" body=e /> }
+                    .into_any();
+            }
+            Some(Ok(items)) => items,
+        };
+        let items: Vec<_> = items
+            .into_iter()
             .filter(|n| !mentions_only || n.kind == "mention")
+            .filter(|n| !n.who.is_empty())
+            .collect();
+        if items.is_empty() {
+            return view! {
+                <EmptyState
+                    shape="flower"
+                    icon="notifications"
+                    title=if mentions_only { "No mentions yet" } else { "Nothing to see here — yet" }
+                    body="Likes, reposts, follows and replies to your posts will show up here."
+                />
+            }
+            .into_any();
+        }
+        items
+            .into_iter()
             .map(|n| {
-                let post = n.post.and_then(|id| store.get(id));
+                let post = n.post.and_then(|id| store.get_untracked(id));
                 if n.kind == "mention" {
                     if let Some(p) = post {
                         return view! { <PostCard post=p /> }.into_any();
                     }
                 }
-                let (icon, class) = match n.kind {
+                let (icon, class) = match n.kind.as_str() {
                     "like" => ("favorite", "n-like"),
                     "repost" => ("repeat", "n-repost"),
                     "follow" => ("person", "n-follow"),
                     _ => ("alternate_email", "n-mention"),
                 };
-                let users: Vec<_> = n.who.iter().filter_map(|h| user(h)).collect();
-                let first = users[0];
-                let others = users.len() - 1;
+                let first = n.who[0];
+                let others = n.who.len() - 1;
                 let target = post
                     .as_ref()
                     .map(crate::post::post_url)
@@ -297,12 +362,12 @@ pub fn Notifications() -> impl IntoView {
                         <m3e-icon class=format!("notice-icon {class}") name=icon filled></m3e-icon>
                         <div class="notice-main">
                             <div class="notice-avatars">
-                                {users.iter().map(|u| view! { <Avatar user=u size=32 /> }).collect_view()}
+                                {n.who.iter().map(|u| view! { <Avatar user=u size=32 /> }).collect_view()}
                             </div>
                             <p>
                                 <strong>{first.name}</strong>
                                 {(others > 0).then(|| format!(" and {others} other{}", if others > 1 { "s" } else { "" }))}
-                                " " {n.text}
+                                " " {n.text.clone()}
                             </p>
                             {post.map(|p| view! { <p class="muted notice-snippet">{p.text.to_string()}</p> })}
                         </div>
@@ -311,6 +376,7 @@ pub fn Notifications() -> impl IntoView {
                 .into_any()
             })
             .collect_view()
+            .into_any()
     };
 
     view! {
@@ -344,9 +410,17 @@ pub fn Messages() -> impl IntoView {
 #[component]
 pub fn Bookmarks() -> impl IntoView {
     let store = expect_context::<Store>();
+    let loading = RwSignal::new(BACKEND);
+    spawn_local(async move {
+        if let Err(e) = store.fetch("bookmarks", None).await {
+            snackbar(&e);
+        }
+        loading.set(false);
+    });
     let posts = Signal::derive(move || by_newest(store.posts.with(|ps| ps.iter().filter(|p| p.bookmarked.get()).cloned().collect())));
     view! {
-        <PageHeader title="Bookmarks" subtitle=format!("@{ME}") />
+        <PageHeader title="Bookmarks" subtitle=Signal::derive(move || format!("@{}", store.session.handle())) />
+        <Show when=move || !loading.get() fallback=|| view! { <Loading label="Loading bookmarks" /> }>
         <Show
             when=move || !posts.with(Vec::is_empty)
             fallback=|| view! {
@@ -355,6 +429,7 @@ pub fn Bookmarks() -> impl IntoView {
         >
             <Feed posts=posts />
         </Show>
+        </Show>
     }
 }
 
@@ -362,31 +437,71 @@ pub fn Bookmarks() -> impl IntoView {
 
 #[component]
 pub fn Profile() -> impl IntoView {
+    let store = expect_context::<Store>();
     let params = use_params_map();
     let handle = Memo::new(move |_| params.read().get("handle").unwrap_or_default());
-    move || match user(&handle.get()) {
-        Some(u) => view! { <ProfileView user=u /> }.into_any(),
-        None => view! { <NotFound /> }.into_any(),
+    let profile = LocalResource::new(move || load_profile(store, handle.get()));
+    move || match profile.get() {
+        None => view! { <PageHeader title="Profile" back=true /><Loading label="Loading profile" /> }.into_any(),
+        Some(Ok(Some((u, stats)))) => view! { <ProfileView user=u stats=stats /> }.into_any(),
+        Some(Ok(None)) => view! { <NotFound /> }.into_any(),
+        Some(Err(e)) => view! {
+            <PageHeader title="Profile" back=true />
+            <EmptyState shape="ghost-ish" icon="person" title="Couldn't load this profile" body=e />
+        }
+        .into_any(),
     }
 }
 
 #[component]
-fn ProfileView(user: &'static crate::data::User) -> impl IntoView {
+fn ProfileView(user: &'static crate::data::User, stats: crate::data::ProfileStats) -> impl IntoView {
     let store = expect_context::<Store>();
     let tab = RwSignal::new(0u8);
     let handle = user.handle;
-    let is_me = handle == ME;
+    let is_me = handle == store.session.handle_untracked();
     let following = move || store.is_following(handle);
 
-    let post_count = move || store.posts.with(|ps| ps.iter().filter(|p| p.author == handle).count());
-    let followers = move || user.followers + (following() as u32);
-    let following_count = move || {
-        if is_me {
-            store.following.with(|f| f.len() as u32)
+    // Counts start from the server's numbers and follow local changes from there.
+    let initially_following = store.following.with_untracked(|f| f.contains(handle));
+    let initial_following_len = store.following.with_untracked(|f| f.len()) as i64;
+    let local_count = move || store.posts.with(|ps| ps.iter().filter(|p| p.author == handle).count());
+    let initial_local = store.posts.with_untracked(|ps| ps.iter().filter(|p| p.author == handle).count()) as i64;
+    let post_count = move || {
+        if BACKEND {
+            (stats.posts as i64 + local_count() as i64 - initial_local).max(0)
         } else {
-            user.following
+            local_count() as i64
         }
     };
+    let followers = move || (stats.followers as i64 + following() as i64 - initially_following as i64).max(0) as u32;
+    let following_count = move || {
+        if is_me {
+            (stats.following as i64 + store.following.with(|f| f.len()) as i64 - initial_following_len).max(0) as u32
+        } else {
+            stats.following
+        }
+    };
+
+    // Backend: load this user's posts, and your likes when that tab opens.
+    let loading = RwSignal::new(BACKEND);
+    Effect::new(move |_| {
+        let likes = tab.get() == 3;
+        if !BACKEND || (likes && !is_me) {
+            return;
+        }
+        loading.set(true);
+        spawn_local(async move {
+            let result = if likes {
+                store.fetch("likes", Some(handle.to_string())).await
+            } else {
+                store.fetch("user", Some(handle.to_string())).await
+            };
+            if let Err(e) = result {
+                snackbar(&e);
+            }
+            loading.set(false);
+        });
+    });
 
     let posts = Signal::derive(move || {
         let t = tab.get();
@@ -473,7 +588,7 @@ fn ProfileView(user: &'static crate::data::User) -> impl IntoView {
             </m3e-tabs>
         </section>
         <Show
-            when=move || !posts.with(Vec::is_empty)
+            when=move || !posts.with(Vec::is_empty) || loading.get()
             fallback=move || {
                 let (title, body) = match tab.get() {
                     3 if !is_me => (format!("@{handle}'s likes are private"), "Only they can see what they've liked.".to_string()),
@@ -485,7 +600,9 @@ fn ProfileView(user: &'static crate::data::User) -> impl IntoView {
                 view! { <EmptyState shape="pill" icon="celebration" title=title body=body /> }
             }
         >
-            <Feed posts=posts />
+            <Show when=move || !posts.with(Vec::is_empty) fallback=|| view! { <Loading label="Loading posts" /> }>
+                <Feed posts=posts />
+            </Show>
         </Show>
     }
 }
@@ -506,22 +623,46 @@ pub fn PostPage() -> impl IntoView {
     let store = expect_context::<Store>();
     let params = use_params_map();
     let id = Memo::new(move |_| params.read().get("id").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0));
+    // Re-render the thread only when the post appears/disappears, not on every cache change.
+    let exists = Memo::new(move |_| {
+        let id = id.get();
+        store.posts.with(|ps| ps.iter().any(|p| p.id == id))
+    });
+    let loading = RwSignal::new(BACKEND);
+    Effect::new(move |_| {
+        let id = id.get();
+        if !BACKEND {
+            return;
+        }
+        loading.set(true);
+        spawn_local(async move {
+            if let Err(e) = store.fetch_thread(id).await {
+                snackbar(&e);
+            }
+            loading.set(false);
+        });
+    });
 
     view! {
         <PageHeader title="Post" back=true />
         {move || {
             let id = id.get();
-            let Some(post) = store.get(id) else {
-                return view! { <EmptyState shape="ghost-ish" icon="search" title="This post doesn't exist" body="It may have been deleted. Try searching for something else." /> }.into_any();
-            };
-            let parent = post.reply_to.and_then(|r| store.get(r));
+            if !exists.get() {
+                return if loading.get() {
+                    view! { <Loading label="Loading post" /> }.into_any()
+                } else {
+                    view! { <EmptyState shape="ghost-ish" icon="search" title="This post doesn't exist" body="It may have been deleted. Try searching for something else." /> }.into_any()
+                };
+            }
+            let Some(post) = store.get_untracked(id) else { return ().into_any() };
+            let parent = Memo::new(move |_| post_parent(store, id));
             let replies = Signal::derive(move || {
                 let mut v: Vec<Post> = store.posts.with(|ps| ps.iter().filter(|p| p.reply_to == Some(id)).cloned().collect());
                 v.sort_by(|a, b| a.created.total_cmp(&b.created));
                 v
             });
             view! {
-                {parent.map(|p| view! { <PostCard post=p thread=true /> })}
+                {move || parent.get().and_then(|pid| store.get_untracked(pid)).map(|p| view! { <PostCard post=p thread=true /> })}
                 <PostCard post=post focused=true />
                 <div class="reply-composer">
                     <Composer reply_to=id />
@@ -531,6 +672,14 @@ pub fn PostPage() -> impl IntoView {
             .into_any()
         }}
     }
+}
+
+/// Id of the cached parent of a post, if both are in the cache.
+fn post_parent(store: Store, id: u32) -> Option<u32> {
+    store.posts.with(|ps| {
+        let parent = ps.iter().find(|p| p.id == id)?.reply_to?;
+        ps.iter().any(|p| p.id == parent).then_some(parent)
+    })
 }
 
 // ---------------- Settings ----------------
@@ -549,6 +698,7 @@ const VARIANTS: &[(&str, &str)] = &[
 #[component]
 pub fn Settings() -> impl IntoView {
     let theme = expect_context::<ThemePrefs>();
+    let store = expect_context::<Store>();
 
     let swatches = SEEDS
         .iter()
@@ -649,10 +799,30 @@ pub fn Settings() -> impl IntoView {
                 </div>
             </div>
 
+            {BACKEND.then(|| view! {
+                <div class="setting-block row">
+                    <div>
+                        <h2>"Account"</h2>
+                        <p class="muted">"Signed in as @" {move || store.session.handle()}</p>
+                    </div>
+                    <m3e-button variant="outlined" on:click=move |_| {
+                        spawn_local(async move {
+                            match crate::api::log_out().await {
+                                Ok(()) => store.sign_in(None),
+                                Err(e) => snackbar(&crate::data::error_text(e)),
+                            }
+                        });
+                    }>
+                        <m3e-icon slot="icon" name="logout"></m3e-icon>
+                        "Log out"
+                    </m3e-button>
+                </div>
+            })}
+
             <p class="muted small about">
-                "Plume is a demo X-style client built with " <strong>"Leptos 0.8"</strong>
-                " (Rust → WebAssembly) and " <strong>"M3E"</strong> " web components. Signed in as "
-                {me().name} ". All data is local."
+                "Plume is an X-style app built with " <strong>"Leptos 0.8"</strong>
+                " (Rust → WebAssembly) and " <strong>"M3E"</strong> " web components. "
+                {if BACKEND { "Posts are stored on the Plume server." } else { "This is the demo build: all data is local to this tab." }}
             </p>
         </section>
     }

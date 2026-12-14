@@ -1,10 +1,15 @@
 # Plume
 
-An X-style social frontend written in **Rust** with **[Leptos](https://leptos.dev) 0.8** (compiled to WebAssembly) and styled with **[M3E](https://matraic.github.io/m3e/)**, a Material 3 Expressive web-component library.
+An X-style social app written in **Rust** with **[Leptos](https://leptos.dev) 0.8** (compiled to WebAssembly) and styled with **[M3E](https://matraic.github.io/m3e/)**, a Material 3 Expressive web-component library.
 
-No React, no virtual DOM, no backend: everything runs in the browser on mock data.
+One codebase, two builds:
 
-## Run it
+| Build | What it is | Where |
+| --- | --- | --- |
+| **Demo** (default) | Frontend only, mock data in memory | GitHub Pages: https://pantarune.github.io/plume/ |
+| **Backend** | Real accounts, posts, likes and follows stored in SQLite by an Axum server | Fly.io (see below) |
+
+## Run the demo
 
 ```sh
 rustup target add wasm32-unknown-unknown   # rust-toolchain.toml also asks for this
@@ -12,77 +17,95 @@ cargo install trunk                         # or: nix shell nixpkgs#trunk
 trunk serve --open                          # http://localhost:8080
 ```
 
-Trunk downloads the matching `wasm-bindgen` and `wasm-opt` on first run.
+Trunk downloads the matching `wasm-bindgen` and `wasm-opt` on first run. On NixOS without rustup, use a Rust toolchain that includes the `wasm32-unknown-unknown` target (for example from `rust-overlay` or `fenix`).
 
-On NixOS without rustup, use a Rust toolchain that includes the `wasm32-unknown-unknown` target (for example from `rust-overlay` or `fenix`).
-
-Production build:
+## Run with the backend locally
 
 ```sh
-trunk build --release      # output in dist/
+PLUME_BACKEND=1 trunk build                 # client that talks to the server
+cargo run --bin plume-server --no-default-features --features ssr
+# → http://localhost:8080  (creates plume.db and seeds it on first run)
 ```
 
-### GitHub Pages
+Server settings (environment variables):
 
-`.github/workflows/pages.yml` builds the site on every push to `main` and publishes it to the `gh-pages` branch. It's served at `https://<user>.github.io/<repo>/`.
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DATABASE_URL` | `sqlite://plume.db` | SQLite file |
+| `SITE_ROOT` | `dist` | Folder with the Trunk build |
+| `PORT` | `8080` | Listen port |
 
-- In the repo's **Settings → Pages**, set the source to "Deploy from a branch", branch `gh-pages`, folder `/`.
-- The workflow builds with `PLUME_BASE=/<repo>` and `--public-url /<repo>/`, so routes and assets work under the sub-path. It also copies `index.html` to `404.html` so deep links like `/plume/ferris` load.
+The session cookie is marked `Secure`. Browsers accept that on `localhost`, but not over plain HTTP on other hosts.
 
-The app uses real URLs (`/explore`, `/ferris/status/3`). Any static host has to serve `index.html` for unknown paths; `trunk serve` already does.
+## Deploy the backend to Fly.io
+
+From the repo root, with [`flyctl`](https://fly.io/docs/flyctl/install/) installed (`nix shell nixpkgs#flyctl`):
+
+```sh
+fly auth login
+fly launch --no-deploy        # reuses fly.toml; pick an app name and a region near you
+fly deploy --ha=false         # one machine, because SQLite lives on one volume
+```
+
+`fly deploy` builds the Dockerfile on Fly's builders, so you don't need Docker locally. The first build takes a while. The `plume_data` volume is created on first deploy and holds `/data/plume.db`. The machine stops when idle and wakes on the next request.
+
+Redeploy after changes with `fly deploy`.
+
+## GitHub Pages (demo)
+
+`.github/workflows/pages.yml` builds the demo on every push to `main` and publishes it to the `gh-pages` branch. It builds with `PLUME_BASE=/<repo>` and `--public-url /<repo>/` so routes and assets work under the sub-path, and copies `index.html` to `404.html` so deep links load.
 
 ## What's in it
 
 | Page | What it does |
 | --- | --- |
-| Home | For you / Following tabs, inline composer, feed, "show older posts" pagination with the M3E loading indicator |
+| Sign in | Create an account or sign in (backend build only) |
+| Home | For you / Following tabs, inline composer, feed, "show older posts" pagination |
 | Post | Thread view: parent, focused post, reply composer, replies |
 | Explore | Search (#tags, @people, text), topic filter chips, trending list |
-| Notifications | Likes, reposts, follows, mentions; All / Mentions tabs |
+| Notifications | Likes, reposts, follows, replies; All / Mentions tabs |
 | Profile | Expressive banner, shape avatar, follow toggle, Posts / Replies / Media / Likes |
 | Bookmarks, Messages | Bookmarked posts; inbox empty state |
-| Settings | Seed colour (swatches morph into a "sunny" shape when picked, or pick any colour), light/dark/system, 8 palette styles, expressive vs standard motion. Saved to localStorage. |
+| Settings | Seed colour, light/dark/system, 8 palette styles, expressive motion, log out |
 
-Interactions: like, repost or quote, bookmark, share (copies the link), reply and compose in an M3E dialog, per-post overflow menu (follow, block, delete your own posts), snackbars with actions, and Ctrl/⌘+Enter to post.
-
-Material 3 Expressive details:
-
-- Avatars are initials inside M3E's expressive shapes (cookie, clover, flower, gem…).
-- Post "media" is a composition of shapes. Tap a shape to morph it into the next one.
-- Toggle buttons change shape when selected, counts roll in with a spring, and a like makes the heart pop.
-- The navigation rail switches between expanded and compact. On phones a nav bar and FAB replace it.
-- Every colour comes from `--md-sys-color-*` roles that `<m3e-theme>` generates from a single seed colour.
+Material 3 Expressive details: avatars are initials inside M3E's shapes, post "media" is a shape composition you can tap to morph, toggle buttons change shape when selected, counts roll in with a spring, and every colour comes from `<m3e-theme>`'s generated palette.
 
 ## Layout
 
 ```
 src/
-  main.rs      entry point
-  shell.rs     App root, theme, router, nav rail / nav bar, sidebar, compose dialog
-  pages.rs     Home, Explore, Notifications, Messages, Bookmarks, Profile, PostPage, Settings, 404
-  post.rs      PostCard, ActionBar, QuoteCard, ArtMedia, Feed
-  composer.rs  Composer (inline, reply, dialog)
-  data.rs      mock users/posts, the reactive Store, theme prefs, formatting
-  state.rs     Clock (live "4m" timestamps), ComposeState, Booted
-  ui.rs        Avatar, rich text (#tags, @mentions, links), snackbar bridge, DOM helpers
-style.css      layout + app styling on top of M3 tokens
-web/m3e.js     entry for the vendored M3E bundle
-vendor/        prebuilt M3E components + SVG icons + Roboto Flex (no CDN needed)
+  main.rs        client entry (feature `csr`)
+  api.rs         shared: data types + Leptos server functions (the client/server boundary)
+  seed.rs        shared: seed users and posts (demo data and first-run database seed)
+  data.rs        client: reactive post cache, users, session, theme prefs
+  shell.rs       client: app root, sign-in gate, router, nav rail / nav bar, sidebar, compose dialog
+  pages.rs       client: Home, Explore, Notifications, Bookmarks, Profile, Post, Settings…
+  auth.rs        client: sign in / create account
+  post.rs        client: PostCard, ActionBar, QuoteCard, ArtMedia, Feed
+  composer.rs    client: Composer (inline, reply, dialog)
+  state.rs, ui.rs
+  server/
+    main.rs      Axum: /api/* server functions + static files with SPA fallback
+    db.rs        SQLite schema & seed, accounts (Argon2), sessions, all queries
+style.css        layout + app styling on top of M3 tokens
+vendor/          prebuilt M3E components + SVG icons + Roboto Flex (no CDN)
+Dockerfile, fly.toml
 ```
 
-### Notes on the approach
+### How it works
 
-- **Fine-grained updates:** each `Post` keeps its own `RwSignal`s (`likes`, `liked`, `bookmarked`…). A `<For>` keyed by id never re-renders the list, so liking a post updates one icon and one number.
-- **Web components from Leptos:** M3E elements are used directly in `view!` (`<m3e-icon-button toggle selected=...>`). Toggle buttons flip their own state on click, so the app listens for their `change` event and reads `selected` back from the element instead of flipping it a second time.
-- **Icons:** `@m3e/icons` registers SVGs for only the ~45 icons the app uses, so no icon font is loaded from Google.
+- **Server functions:** every call (`list_posts`, `set_reaction`, `sign_up`…) is a `#[server]` function in `api.rs`. In the client build it compiles to a small `fetch` to `/api/<name>`. In the server build the body runs against SQLite. There's no hand-written REST layer.
+- **Accounts:** passwords are hashed with Argon2. A random 256-bit session token is stored in SQLite and sent as an `HttpOnly; Secure; SameSite=Lax` cookie that lasts 30 days.
+- **Client cache:** pages fetch from the server and merge into one reactive cache. Each `Post` keeps its own `RwSignal`s, so liking a post updates one icon and one number. Likes, reposts, bookmarks and follows update the UI immediately, then sync; if the server refuses, they roll back.
+- **Demo vs backend:** `PLUME_BACKEND=1` at build time switches the client to the server. Without it, the same UI runs on the in-memory seed data.
+- **M3E from Leptos:** web components are used directly in `view!`. M3E toggle buttons flip their own state, so the app reads `selected` back from their `change` event instead of flipping it a second time.
 
 ### Rebuilding the vendor bundle
 
-Only needed if you edit `web/m3e.js`, for example to add an icon or component:
+Only needed if you edit `web/m3e.js`, for example to add an icon:
 
 ```sh
-npm install
-npm run vendor
+npm install && npm run vendor
 ```
 
 ---

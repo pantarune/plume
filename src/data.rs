@@ -1,162 +1,114 @@
-//! Mock data and the reactive app store. Everything lives in memory; there is no backend.
+//! Client-side data: the reactive post cache, users, the signed-in session and theme prefs.
+//!
+//! Two modes, chosen at build time:
+//! - demo (default): everything lives in memory, seeded from `seed.rs` (the GitHub Pages build).
+//! - backend (`PLUME_BACKEND=1`): pages fetch from the Axum server and merge results into the
+//!   same cache; changes apply optimistically and are then sent to the server.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use leptos::prelude::*;
+use leptos::task::spawn_local;
 
-/// A user account. Static seed data, so `&'static` everywhere keeps things cheap and `Copy`.
-#[derive(Debug, PartialEq)]
-pub struct User {
-    pub handle: &'static str,
-    pub name: &'static str,
-    pub bio: &'static str,
-    pub location: &'static str,
-    pub website: &'static str,
-    pub joined: &'static str,
-    pub verified: bool,
-    /// One of M3E's expressive shape names, used as the avatar mask.
-    pub shape: &'static str,
-    /// 0 = primary, 1 = secondary, 2 = tertiary container colour.
-    pub tone: u8,
-    pub followers: u32,
-    pub following: u32,
+use crate::api::{self, NoticeDto, PostDto, ProfileDto, UserDto};
+use crate::seed::{DEMO_FOLLOWING, NOTICES, OLDER, SEED_POSTS, shape_name};
+pub use crate::seed::{DEMO_USER, MAX_CHARS, TRENDS, USERS, User};
+use crate::ui::snackbar;
+
+/// True when built with `PLUME_BACKEND=1` (the Fly.io build).
+pub const BACKEND: bool = option_env!("PLUME_BACKEND").is_some();
+
+pub fn now() -> f64 {
+    js_sys::Date::now()
 }
 
-pub const ME: &str = "plumedev";
+/// Human-readable message from a server function error.
+pub fn error_text(e: ServerFnError) -> String {
+    match e {
+        ServerFnError::ServerError(m) => m,
+        ServerFnError::Request(_) | ServerFnError::Response(_) => "Can't reach the server. Check your connection.".into(),
+        other => other.to_string(),
+    }
+}
 
-pub static USERS: &[User] = &[
-    User {
-        handle: ME,
-        name: "Plume Dev",
-        bio: "Building a social client in Rust + WebAssembly with Material 3 Expressive. Shapes are a personality trait.",
-        location: "İzmir",
-        website: "github.com/leptos-rs/leptos",
-        joined: "December 2026",
-        verified: false,
-        shape: "sunny",
-        tone: 0,
-        followers: 312,
-        following: 3,
-    },
-    User {
-        handle: "ferris",
-        name: "Ferris",
-        bio: "Unofficial crab. Borrow checker enjoyer. 🦀",
-        location: "The stack",
-        website: "rust-lang.org",
-        joined: "May 2015",
-        verified: true,
-        shape: "9-sided-cookie",
-        tone: 2,
-        followers: 1_204_331,
-        following: 87,
-    },
-    User {
-        handle: "materialdesign",
-        name: "Material Design",
-        bio: "Fan account posting about shape, motion and colour systems.",
-        location: "Everywhere",
-        website: "m3.material.io",
-        joined: "June 2014",
-        verified: true,
-        shape: "4-leaf-clover",
-        tone: 1,
-        followers: 412_908,
-        following: 120,
-    },
-    User {
-        handle: "gbj",
-        name: "Leptos Weekly",
-        bio: "News and tips about fine-grained reactivity on the web.",
-        location: "Signals graph",
-        website: "leptos.dev",
-        joined: "October 2022",
-        verified: true,
-        shape: "flower",
-        tone: 0,
-        followers: 48_211,
-        following: 402,
-    },
-    User {
-        handle: "ayse_draws",
-        name: "Ayşe Kaya",
-        bio: "Illustrator. Motion design. Too many sketchbooks.",
-        location: "İstanbul",
-        website: "",
-        joined: "March 2019",
-        verified: false,
-        shape: "puffy",
-        tone: 2,
-        followers: 8_904,
-        following: 611,
-    },
-    User {
-        handle: "niri_tips",
-        name: "niri tips",
-        bio: "Daily tips for the scrollable-tiling Wayland compositor.",
-        location: "Wayland",
-        website: "github.com/YaLTeR/niri",
-        joined: "January 2024",
-        verified: false,
-        shape: "pill",
-        tone: 1,
-        followers: 22_480,
-        following: 12,
-    },
-    User {
-        handle: "museumnerd",
-        name: "Museum Nerd",
-        bio: "Archaeology, iconography and the stories objects tell.",
-        location: "Ephesus, probably",
-        website: "",
-        joined: "August 2017",
-        verified: false,
-        shape: "arch",
-        tone: 0,
-        followers: 64_002,
-        following: 845,
-    },
-    User {
-        handle: "perfbook",
-        name: "Perf Book",
-        bio: "Cache lines, branch predictors and other things that make code fast.",
-        location: "L1d",
-        website: "",
-        joined: "February 2020",
-        verified: true,
-        shape: "gem",
-        tone: 1,
-        followers: 130_550,
-        following: 64,
-    },
-    User {
-        handle: "tea_and_types",
-        name: "Deniz",
-        bio: "Type theory over çay.",
-        location: "Ankara",
-        website: "",
-        joined: "July 2021",
-        verified: false,
-        shape: "ghost-ish",
-        tone: 2,
-        followers: 2_311,
-        following: 198,
-    },
-];
+// ---------------- users ----------------
+
+thread_local! {
+    /// Users that arrived from the server. Leaked once per account so `&'static User` works
+    /// everywhere; the set is bounded by the accounts this tab has seen.
+    static INTERNED: RefCell<Vec<&'static User>> = const { RefCell::new(Vec::new()) };
+}
+
+fn leak(s: &str) -> &'static str {
+    Box::leak(s.to_string().into_boxed_str())
+}
 
 pub fn user(handle: &str) -> Option<&'static User> {
-    USERS.iter().find(|u| u.handle.eq_ignore_ascii_case(handle))
+    INTERNED
+        .with(|i| i.borrow().iter().copied().find(|u| u.handle.eq_ignore_ascii_case(handle)))
+        .or_else(|| {
+            (!BACKEND)
+                .then(|| USERS.iter().find(|u| u.handle.eq_ignore_ascii_case(handle)))
+                .flatten()
+        })
 }
 
-pub fn me() -> &'static User {
-    user(ME).expect("current user exists")
+/// Returns the `'static` user for a server record, creating it on first sight.
+pub fn intern_user(dto: &UserDto) -> &'static User {
+    if let Some(u) = INTERNED.with(|i| i.borrow().iter().copied().find(|u| u.handle == dto.handle)) {
+        return u;
+    }
+    let u: &'static User = Box::leak(Box::new(User {
+        handle: leak(&dto.handle),
+        name: leak(&dto.name),
+        bio: leak(&dto.bio),
+        location: leak(&dto.location),
+        website: leak(&dto.website),
+        joined: leak(&dto.joined),
+        verified: dto.verified,
+        shape: shape_name(&dto.shape).unwrap_or("circle"),
+        tone: dto.tone,
+        followers: dto.followers,
+        following: dto.following,
+    }));
+    INTERNED.with(|i| i.borrow_mut().push(u));
+    u
 }
+
+/// The signed-in account (always the demo user in demo mode).
+#[derive(Clone, Copy)]
+pub struct Session {
+    pub user: RwSignal<Option<&'static User>>,
+    /// False until the backend has answered "who am I?".
+    pub ready: RwSignal<bool>,
+}
+
+impl Session {
+    pub fn handle(&self) -> &'static str {
+        self.user.get().map(|u| u.handle).unwrap_or("")
+    }
+    pub fn handle_untracked(&self) -> &'static str {
+        self.user.get_untracked().map(|u| u.handle).unwrap_or("")
+    }
+}
+
+// ---------------- posts ----------------
 
 /// Decorative "media" for a post: three expressive shapes composed on a tonal canvas.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Art {
     pub shapes: [&'static str; 3],
+}
+
+impl Art {
+    fn from_names(names: &[String]) -> Option<Art> {
+        let s: Vec<&'static str> = names.iter().filter_map(|n| shape_name(n)).collect();
+        (s.len() == 3).then(|| Art {
+            shapes: [s[0], s[1], s[2]],
+        })
+    }
 }
 
 pub fn next_shape(current: &str) -> &'static str {
@@ -192,6 +144,7 @@ pub struct Post {
     /// Milliseconds since the Unix epoch.
     pub created: f64,
     pub reply_to: Option<u32>,
+    pub reply_to_handle: Option<&'static str>,
     pub quote_of: Option<u32>,
     pub art: Option<Art>,
     pub views: u32,
@@ -205,13 +158,14 @@ pub struct Post {
 
 impl Post {
     #[allow(clippy::too_many_arguments)]
-    fn seed(id: u32, author: &'static str, minutes_ago: f64, text: &str, replies: u32, reposts: u32, likes: u32, views: u32) -> Self {
+    fn new(id: u32, author: &'static str, text: &str, created: f64, views: u32, replies: u32, reposts: u32, likes: u32) -> Self {
         Post {
             id,
             author,
             text: text.into(),
-            created: now() - minutes_ago * 60_000.0,
+            created,
             reply_to: None,
+            reply_to_handle: None,
             quote_of: None,
             art: None,
             views,
@@ -223,150 +177,286 @@ impl Post {
             bookmarked: RwSignal::new(false),
         }
     }
-    fn art(mut self, shapes: [&'static str; 3]) -> Self {
-        self.art = Some(Art { shapes });
-        self
-    }
-    fn reply(mut self, to: u32) -> Self {
-        self.reply_to = Some(to);
-        self
-    }
-    fn quote(mut self, of: u32) -> Self {
-        self.quote_of = Some(of);
-        self
-    }
-    fn liked(self) -> Self {
-        self.liked.set(true);
-        self
-    }
-    fn bookmarked(self) -> Self {
-        self.bookmarked.set(true);
-        self
-    }
-}
 
-pub fn now() -> f64 {
-    js_sys::Date::now()
+    fn from_dto(d: &PostDto) -> Self {
+        let author = intern_user(&d.author).handle;
+        let mut p = Post::new(d.id, author, &d.text, d.created, d.views, d.replies, d.reposts, d.likes);
+        p.reply_to = d.reply_to;
+        p.reply_to_handle = d
+            .reply_to_handle
+            .as_deref()
+            .map(|h| user(h).map(|u| u.handle).unwrap_or_else(|| leak(h)));
+        p.quote_of = d.quote_of;
+        p.art = d.art.as_deref().and_then(Art::from_names);
+        p.liked.set(d.liked);
+        p.reposted.set(d.reposted);
+        p.bookmarked.set(d.bookmarked);
+        p
+    }
+
+    /// Refreshes counters from a newer server copy.
+    fn update_from(&self, d: &PostDto) {
+        self.replies.set(d.replies);
+        self.likes.set(d.likes);
+        self.liked.set(d.liked);
+        self.reposts.set(d.reposts);
+        self.reposted.set(d.reposted);
+        self.bookmarked.set(d.bookmarked);
+    }
 }
 
 fn seed_posts() -> Vec<Post> {
-    vec![
-        Post::seed(1, "materialdesign", 4.0, "Expressive isn't decoration. Shape, motion and colour each carry meaning: a button that morphs when pressed tells you it heard you. Try tapping the shapes below 👇 #M3Expressive", 182, 940, 6_120, 211_000).art(["sunny", "4-sided-cookie", "flower"]),
-        Post::seed(2, "gbj", 22.0, "Leptos tip: put signals *inside* your row structs. A <For> keyed by id then never re-renders the list — a like only touches one text node. #rustlang #leptos", 41, 230, 1_802, 52_300),
-        Post::seed(3, "ferris", 47.0, "hot take: the borrow checker is just a very strict friend who wants you to be happy", 512, 3_204, 28_410, 1_302_000),
-        Post::seed(4, "ayse_draws", 95.0, "New sketchbook spread: trying to draw only with the 35 Material shapes. Turns out a cookie and a clover make a pretty good cat.", 64, 310, 4_402, 88_000).art(["9-sided-cookie", "4-leaf-clover", "pill"]),
-        Post::seed(5, "niri_tips", 130.0, "Tip: bind Mod+R to switch-preset-column-width and cycle 1/3, 1/2, 2/3 widths. Your ultrawide will thank you. #niri #wayland", 28, 150, 1_211, 31_000).bookmarked(),
-        Post::seed(6, "museumnerd", 210.0, "Hermes carries a caduceus, wears winged sandals and a petasos. Once you know the attributes you can spot him on any vase from across the room. Iconography is basically pattern matching.", 97, 512, 7_380, 140_200).liked(),
-        Post::seed(7, "perfbook", 300.0, "Your hashmap isn't slow. Your hash function is touching 3 cache lines per lookup. Measure before you rewrite.", 140, 1_904, 12_002, 402_000),
-        Post::seed(8, ME, 420.0, "First post from Plume — a social client written in Rust, compiled to WebAssembly, wearing Material 3 Expressive. No React, no virtual DOM. @gbj you'd like this.", 3, 7, 42, 1_204),
-        Post::seed(9, "tea_and_types", 600.0, "Every enum is a little proof that you thought about all the cases. Every `_ =>` is a tiny lie you tell your future self.", 33, 401, 3_900, 61_000),
-        Post::seed(10, "materialdesign", 900.0, "Springs > curves. Motion that overshoots a little feels physical; motion that eases perfectly feels like a slideshow.", 76, 420, 5_030, 120_000),
-        Post::seed(11, "ferris", 1_500.0, "Shipped a 200 KB wasm bundle today. The JS framework folks are taking it personally. #rustlang", 210, 1_100, 9_870, 310_000).quote(2),
-        Post::seed(12, "ayse_draws", 2_800.0, "Colour palette of the week, generated from a single seed colour. Dynamic colour is cheating and I love it.", 18, 92, 1_660, 24_000).art(["burst", "gem", "arch"]),
-        // Replies
-        Post::seed(101, "ayse_draws", 3.0, "The cookie shape morph is so satisfying. Spent 5 minutes just tapping it.", 2, 1, 88, 2_000).reply(1),
-        Post::seed(102, "perfbook", 2.0, "Expressive motion with springs is also cheaper to tune than hand-made cubic beziers. Fewer magic numbers.", 1, 4, 61, 1_800).reply(1),
-        Post::seed(103, "ferris", 15.0, "this is the way 🦀", 0, 12, 340, 6_000).reply(2),
-        Post::seed(104, "tea_and_types", 40.0, "Strict friends are the best friends.", 1, 3, 120, 2_500).reply(3),
-        Post::seed(105, "gbj", 400.0, "Oh this is lovely. Fine-grained updates + web components is a great combo.", 0, 2, 30, 900).reply(8),
-    ]
+    let now = now();
+    SEED_POSTS
+        .iter()
+        .map(|s| {
+            let mut p = Post::new(
+                s.id,
+                s.author,
+                s.text,
+                now - s.minutes_ago * 60_000.0,
+                s.views,
+                s.replies,
+                s.reposts,
+                s.likes,
+            );
+            p.reply_to = s.reply_to;
+            p.reply_to_handle = s.reply_to.and_then(|r| SEED_POSTS.iter().find(|x| x.id == r)).map(|x| x.author);
+            p.quote_of = s.quote_of;
+            p.art = s.art.map(|shapes| Art { shapes });
+            p.liked.set(s.liked);
+            p.bookmarked.set(s.bookmarked);
+            p
+        })
+        .collect()
 }
 
-/// Templates used to "load more" older posts.
-static OLDER: &[(&str, &str)] = &[
-    (
-        "perfbook",
-        "Branch prediction is just the CPU guessing your if-statements. Make it easy to guess.",
-    ),
-    (
-        "museumnerd",
-        "Dionysos iconography checklist: thyrsus, kantharos, ivy wreath, a panther or two. Bonus points for maenads.",
-    ),
-    (
-        "niri_tips",
-        "You can name workspaces in niri and they stay put across monitor hotplugs. #niri",
-    ),
-    (
-        "gbj",
-        "Reminder: Memo<T> only notifies when the value actually changes. Great for derived UI state. #leptos",
-    ),
-    (
-        "materialdesign",
-        "Tonal palettes mean every colour role has a guaranteed contrast pair. Accessibility by construction.",
-    ),
-    (
-        "tea_and_types",
-        "Option<T> is the most loving type in any language. It tells you, gently, that something might not be there.",
-    ),
-    (
-        "ayse_draws",
-        "Animated the 'very-sunny' shape breathing in and out. It looks like it's laughing.",
-    ),
-    (
-        "ferris",
-        "cargo clippy -- -W clippy::pedantic   # for when you want to feel something",
-    ),
-];
+#[derive(Clone, Copy, PartialEq)]
+pub enum Reaction {
+    Like,
+    Repost,
+    Bookmark,
+}
+
+impl Reaction {
+    fn name(self) -> &'static str {
+        match self {
+            Reaction::Like => "like",
+            Reaction::Repost => "repost",
+            Reaction::Bookmark => "bookmark",
+        }
+    }
+    fn signals(self, p: &Post) -> (RwSignal<bool>, Option<RwSignal<u32>>) {
+        match self {
+            Reaction::Like => (p.liked, Some(p.likes)),
+            Reaction::Repost => (p.reposted, Some(p.reposts)),
+            Reaction::Bookmark => (p.bookmarked, None),
+        }
+    }
+}
 
 /// Global, reactive app state.
 #[derive(Clone, Copy)]
 pub struct Store {
     pub posts: RwSignal<Vec<Post>>,
     pub following: RwSignal<HashSet<&'static str>>,
+    pub session: Session,
     next_id: StoredValue<u32>,
     older_cursor: StoredValue<usize>,
 }
 
 impl Store {
     pub fn new() -> Self {
-        Store {
-            posts: RwSignal::new(seed_posts()),
-            following: RwSignal::new(["gbj", "materialdesign", "niri_tips"].into_iter().collect()),
+        let session = Session {
+            user: RwSignal::new(None),
+            ready: RwSignal::new(false),
+        };
+        let store = Store {
+            posts: RwSignal::new(if BACKEND { vec![] } else { seed_posts() }),
+            following: RwSignal::new(if BACKEND {
+                HashSet::new()
+            } else {
+                DEMO_FOLLOWING.iter().copied().collect()
+            }),
+            session,
             next_id: StoredValue::new(1_000),
             older_cursor: StoredValue::new(0),
+        };
+        if BACKEND {
+            spawn_local(async move {
+                match api::whoami().await {
+                    Ok(me) => store.sign_in(me),
+                    Err(e) => snackbar(&error_text(e)),
+                }
+                session.ready.set(true);
+            });
+        } else {
+            session.user.set(USERS.iter().find(|u| u.handle == DEMO_USER));
+            session.ready.set(true);
+        }
+        store
+    }
+
+    pub fn sign_in(&self, me: Option<api::MeDto>) {
+        match me {
+            Some(me) => {
+                let u = intern_user(&me.user);
+                let follows = me
+                    .following
+                    .iter()
+                    .map(|h| user(h).map(|u| u.handle).unwrap_or_else(|| leak(h)))
+                    .collect();
+                self.following.set(follows);
+                self.session.user.set(Some(u));
+            }
+            None => {
+                self.session.user.set(None);
+                self.following.set(HashSet::new());
+                self.posts.set(vec![]);
+            }
         }
     }
 
+    /// Reactive lookup (re-runs when the cache changes).
     pub fn get(&self, id: u32) -> Option<Post> {
         self.posts.with(|ps| ps.iter().find(|p| p.id == id).cloned())
     }
 
-    pub fn publish(&self, text: String, reply_to: Option<u32>, quote_of: Option<u32>, art: Option<Art>) -> u32 {
+    pub fn get_untracked(&self, id: u32) -> Option<Post> {
+        self.posts.with_untracked(|ps| ps.iter().find(|p| p.id == id).cloned())
+    }
+
+    /// Adds or refreshes posts from the server (quoted posts included).
+    pub fn merge(&self, dtos: &[PostDto]) {
+        let mut flat: Vec<&PostDto> = Vec::new();
+        for d in dtos {
+            if let Some(q) = &d.quote {
+                flat.push(q);
+            }
+            flat.push(d);
+        }
+        let mut fresh = Vec::new();
+        self.posts.with_untracked(|ps| {
+            for d in flat {
+                match ps.iter().find(|p| p.id == d.id) {
+                    Some(existing) => existing.update_from(d),
+                    None if !fresh.iter().any(|p: &Post| p.id == d.id) => fresh.push(Post::from_dto(d)),
+                    None => {}
+                }
+            }
+        });
+        if !fresh.is_empty() {
+            self.posts.update(|ps| ps.extend(fresh));
+        }
+    }
+
+    /// Fetches a feed from the backend into the cache. No-op in demo mode.
+    pub async fn fetch(&self, kind: &str, arg: Option<String>) -> Result<(), String> {
+        if !BACKEND {
+            return Ok(());
+        }
+        let posts = api::list_posts(kind.to_string(), arg, None).await.map_err(error_text)?;
+        self.merge(&posts);
+        Ok(())
+    }
+
+    pub async fn fetch_thread(&self, id: u32) -> Result<(), String> {
+        if !BACKEND {
+            return Ok(());
+        }
+        let posts = api::get_thread(id).await.map_err(error_text)?;
+        self.merge(&posts);
+        Ok(())
+    }
+
+    pub async fn publish(&self, text: String, reply_to: Option<u32>, quote_of: Option<u32>, art: Option<Art>) -> Result<u32, String> {
+        if BACKEND {
+            let art_param = art.map(|a| a.shapes.join(","));
+            let dto = api::create_post(text, reply_to, quote_of, art_param).await.map_err(error_text)?;
+            self.merge(std::slice::from_ref(&dto));
+            if let Some(parent) = reply_to.and_then(|r| self.get_untracked(r)) {
+                parent.replies.update(|n| *n += 1);
+            }
+            return Ok(dto.id);
+        }
         let id = self.next_id.get_value();
         self.next_id.set_value(id + 1);
-        let post = Post {
-            id,
-            author: ME,
-            text: text.into(),
-            created: now(),
-            reply_to,
-            quote_of,
-            art,
-            views: 0,
-            replies: RwSignal::new(0),
-            likes: RwSignal::new(0),
-            liked: RwSignal::new(false),
-            reposts: RwSignal::new(0),
-            reposted: RwSignal::new(false),
-            bookmarked: RwSignal::new(false),
-        };
-        if let Some(parent) = reply_to.and_then(|r| self.get(r)) {
+        let me = self.session.handle_untracked();
+        let mut post = Post::new(id, me, &text, now(), 0, 0, 0, 0);
+        post.reply_to = reply_to;
+        post.reply_to_handle = reply_to.and_then(|r| self.get_untracked(r)).map(|p| p.author);
+        post.quote_of = quote_of;
+        post.art = art;
+        if let Some(parent) = reply_to.and_then(|r| self.get_untracked(r)) {
             parent.replies.update(|n| *n += 1);
         }
         self.posts.update(|ps| ps.insert(0, post));
-        id
+        Ok(id)
     }
 
     pub fn delete(&self, id: u32) {
-        if let Some(parent) = self.get(id).and_then(|p| p.reply_to).and_then(|r| self.get(r)) {
+        let parent = self.get_untracked(id).and_then(|p| p.reply_to).and_then(|r| self.get_untracked(r));
+        if let Some(parent) = parent {
             parent.replies.update(|n| *n = n.saturating_sub(1));
         }
         self.posts.update(|ps| ps.retain(|p| p.id != id));
+        if BACKEND {
+            spawn_local(async move {
+                if let Err(e) = api::delete_post(id).await {
+                    snackbar(&error_text(e));
+                }
+            });
+        }
     }
 
-    /// Appends a batch of older, generated posts (fake pagination).
-    pub fn load_older(&self) {
-        let oldest = self.posts.with(|ps| ps.iter().map(|p| p.created).fold(f64::MAX, f64::min));
+    /// Like / repost / bookmark: updates the UI now, then syncs (reverting if the server refuses).
+    pub fn react(&self, post: &Post, kind: Reaction, on: bool) {
+        let (flag, count) = kind.signals(post);
+        if flag.get_untracked() == on {
+            return;
+        }
+        flag.set(on);
+        if let Some(c) = count {
+            c.update(|n| *n = if on { *n + 1 } else { n.saturating_sub(1) });
+        }
+        if BACKEND {
+            let id = post.id;
+            spawn_local(async move {
+                match api::set_reaction(id, kind.name().to_string(), on).await {
+                    Ok(n) => {
+                        if let Some(c) = count {
+                            c.set(n);
+                        }
+                    }
+                    Err(e) => {
+                        flag.set(!on);
+                        if let Some(c) = count {
+                            c.update(|n| *n = if on { n.saturating_sub(1) } else { *n + 1 });
+                        }
+                        snackbar(&error_text(e));
+                    }
+                }
+            });
+        }
+    }
+
+    /// Appends a batch of older posts (generated in demo mode, fetched from the server otherwise).
+    pub async fn load_older(&self) -> Result<(), String> {
+        let oldest = self.posts.with_untracked(|ps| {
+            ps.iter()
+                .filter(|p| p.reply_to.is_none())
+                .map(|p| p.created)
+                .fold(f64::MAX, f64::min)
+        });
+        if BACKEND {
+            let before = (oldest < f64::MAX).then_some(oldest);
+            let posts = api::list_posts("for_you".into(), None, before).await.map_err(error_text)?;
+            if posts.is_empty() {
+                return Err("You're all caught up.".into());
+            }
+            self.merge(&posts);
+            return Ok(());
+        }
         let mut cursor = self.older_cursor.get_value();
         let mut batch = Vec::new();
         for i in 0..4 {
@@ -375,8 +465,16 @@ impl Store {
             let id = self.next_id.get_value();
             self.next_id.set_value(id + 1);
             let k = id.wrapping_mul(2_654_435_761);
-            let mut p = Post::seed(id, author, 0.0, text, k % 60, k % 300, k % 3_000 + 20, k % 90_000 + 500);
-            p.created = oldest - (i as f64 + 1.0) * 47.0 * 60_000.0;
+            let mut p = Post::new(
+                id,
+                author,
+                text,
+                oldest - (i as f64 + 1.0) * 47.0 * 60_000.0,
+                k % 90_000 + 500,
+                k % 60,
+                k % 300,
+                k % 3_000 + 20,
+            );
             if cursor % 3 == 0 {
                 p.art = Some(Art {
                     shapes: ["very-sunny", "pentagon", "heart"],
@@ -386,12 +484,14 @@ impl Store {
         }
         self.older_cursor.set_value(cursor);
         self.posts.update(|ps| ps.extend(batch));
+        Ok(())
     }
 
     pub fn is_following(&self, handle: &str) -> bool {
         self.following.with(|f| f.contains(handle))
     }
 
+    /// Follows or unfollows; returns the new state.
     pub fn toggle_follow(&self, handle: &'static str) -> bool {
         let mut now_following = false;
         self.following.update(|f| {
@@ -400,9 +500,137 @@ impl Store {
                 now_following = true;
             }
         });
+        if BACKEND {
+            let following = self.following;
+            spawn_local(async move {
+                if let Err(e) = api::set_follow(handle.to_string(), now_following).await {
+                    following.update(|f| {
+                        if now_following {
+                            f.remove(handle);
+                        } else {
+                            f.insert(handle);
+                        }
+                    });
+                    snackbar(&error_text(e));
+                }
+            });
+        }
         now_following
     }
 }
+
+// ---------------- people & notifications ----------------
+
+/// Follower counts etc. for a profile header.
+#[derive(Clone, Copy, PartialEq)]
+pub struct ProfileStats {
+    pub followers: u32,
+    pub following: u32,
+    pub posts: u32,
+}
+
+pub async fn load_profile(store: Store, handle: String) -> Result<Option<(&'static User, ProfileStats)>, String> {
+    if !BACKEND {
+        return Ok(user(&handle).map(|u| {
+            let posts = store
+                .posts
+                .with_untracked(|ps| ps.iter().filter(|p| p.author == u.handle).count() as u32);
+            (
+                u,
+                ProfileStats {
+                    followers: u.followers,
+                    following: u.following,
+                    posts,
+                },
+            )
+        }));
+    }
+    let Some(ProfileDto {
+        user: dto,
+        followers,
+        following,
+        is_following,
+        posts,
+    }) = api::get_profile(handle).await.map_err(error_text)?
+    else {
+        return Ok(None);
+    };
+    let u = intern_user(&dto);
+    store.following.update(|f| {
+        if is_following {
+            f.insert(u.handle);
+        } else {
+            f.remove(u.handle);
+        }
+    });
+    Ok(Some((
+        u,
+        ProfileStats {
+            followers,
+            following,
+            posts,
+        },
+    )))
+}
+
+/// People search; an empty query returns follow suggestions.
+pub async fn find_people(query: String) -> Vec<&'static User> {
+    if BACKEND {
+        return api::find_users(query)
+            .await
+            .map(|us| us.iter().map(intern_user).collect())
+            .unwrap_or_default();
+    }
+    let q = query.trim().trim_start_matches('@').to_lowercase();
+    USERS
+        .iter()
+        .filter(|u| u.handle != DEMO_USER)
+        .filter(|u| {
+            if q.is_empty() {
+                !DEMO_FOLLOWING.contains(&u.handle)
+            } else {
+                u.handle.contains(&q) || u.name.to_lowercase().contains(&q)
+            }
+        })
+        .take(if q.is_empty() { 3 } else { 20 })
+        .collect()
+}
+
+#[derive(Clone)]
+pub struct NoticeView {
+    pub kind: String,
+    pub who: Vec<&'static User>,
+    pub text: String,
+    pub post: Option<u32>,
+}
+
+pub async fn load_notices(store: Store) -> Result<Vec<NoticeView>, String> {
+    if !BACKEND {
+        return Ok(NOTICES
+            .iter()
+            .map(|n| NoticeView {
+                kind: n.kind.into(),
+                who: n.who.iter().filter_map(|h| user(h)).collect(),
+                text: n.text.into(),
+                post: n.post,
+            })
+            .collect());
+    }
+    let notices: Vec<NoticeDto> = api::notifications().await.map_err(error_text)?;
+    let posts: Vec<PostDto> = notices.iter().filter_map(|n| n.post.clone()).collect();
+    store.merge(&posts);
+    Ok(notices
+        .into_iter()
+        .map(|n| NoticeView {
+            who: n.who.iter().map(intern_user).collect(),
+            post: n.post.map(|p| p.id),
+            kind: n.kind,
+            text: n.text,
+        })
+        .collect())
+}
+
+// ---------------- theme ----------------
 
 /// Theme preferences, persisted to localStorage.
 #[derive(Clone, Copy)]
@@ -457,57 +685,7 @@ impl ThemePrefs {
     }
 }
 
-/// Notification feed (static).
-pub struct Notice {
-    pub kind: &'static str,
-    pub who: &'static [&'static str],
-    pub text: &'static str,
-    pub post: Option<u32>,
-}
-
-pub static NOTICES: &[Notice] = &[
-    Notice {
-        kind: "like",
-        who: &["gbj", "ayse_draws", "perfbook"],
-        text: "liked your post",
-        post: Some(8),
-    },
-    Notice {
-        kind: "mention",
-        who: &["gbj"],
-        text: "replied to your post",
-        post: Some(105),
-    },
-    Notice {
-        kind: "follow",
-        who: &["tea_and_types", "museumnerd"],
-        text: "followed you",
-        post: None,
-    },
-    Notice {
-        kind: "repost",
-        who: &["ferris"],
-        text: "reposted your post",
-        post: Some(8),
-    },
-    Notice {
-        kind: "like",
-        who: &["niri_tips"],
-        text: "liked your post",
-        post: Some(8),
-    },
-];
-
-pub static TRENDS: &[(&str, &str, &str)] = &[
-    ("Technology · Trending", "#M3Expressive", "18.2K posts"),
-    ("Programming", "#rustlang", "42.9K posts"),
-    ("Trending in Türkiye", "#İzmir", "9,120 posts"),
-    ("Web", "WebAssembly", "12.4K posts"),
-    ("Linux · Trending", "#niri", "3,402 posts"),
-    ("Art", "Iconography", "1,980 posts"),
-];
-
-// ---------- formatting helpers ----------
+// ---------------- formatting helpers ----------------
 
 pub fn compact(n: u32) -> String {
     match n {
@@ -522,6 +700,8 @@ fn trim(s: String) -> String {
     s.strip_suffix(".0").map(str::to_string).unwrap_or(s)
 }
 
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
 pub fn relative_time(created: f64) -> String {
     let secs = ((now() - created) / 1000.0).max(0.0) as u64;
     match secs {
@@ -531,15 +711,13 @@ pub fn relative_time(created: f64) -> String {
         3_600..=86_399 => format!("{}h", secs / 3_600),
         _ => {
             let d = js_sys::Date::new(&created.into());
-            let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-            format!("{} {}", months[d.get_month() as usize], d.get_date())
+            format!("{} {}", MONTHS[d.get_month() as usize], d.get_date())
         }
     }
 }
 
 pub fn full_time(created: f64) -> String {
     let d = js_sys::Date::new(&created.into());
-    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let (h, m) = (d.get_hours(), d.get_minutes());
     let (h12, ampm) = match h {
         0 => (12, "AM"),
@@ -549,7 +727,7 @@ pub fn full_time(created: f64) -> String {
     };
     format!(
         "{h12}:{m:02} {ampm} · {} {}, {}",
-        months[d.get_month() as usize],
+        MONTHS[d.get_month() as usize],
         d.get_date(),
         d.get_full_year()
     )
