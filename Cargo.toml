@@ -1,0 +1,20 @@
+[package]
+name = "plume"
+version = "0.1.0"
+edition = "2024"
+description = "An X-style social frontend in Leptos with Material 3 Expressive (M3E) web components"
+license = "MIT"
+
+[dependencies]
+leptos = { version = "0.8", features = ["csr"] }
+leptos_router = "0.8"
+wasm-bindgen = "=0.2.130"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["HtmlTextAreaElement", "HtmlInputElement", "Window", "Document", "Element", "KeyboardEvent", "ScrollToOptions", "ScrollBehavior", "Storage", "Navigator", "Clipboard", "Location", "History", "Selection", "MouseEvent", "Event", "EventTarget", "SubmitEvent", "HtmlElement"] }
+console_error_panic_hook = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

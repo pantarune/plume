@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <!-- Trunk fills this with --public-url so assets resolve under a sub-path (GitHub Pages). -->
+    <base data-trunk-public-url />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Plume</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='46' fill='%236750a4'/></svg>" />
+
+    <!-- Vendored M3E components + icons + Roboto Flex (rebuild with `npm run vendor`) -->
+    <link data-trunk rel="copy-dir" href="vendor" />
+    <link rel="stylesheet" href="vendor/fonts.css" />
+    <script type="module" src="vendor/m3e.js"></script>
+
+    <link data-trunk rel="css" href="style.css" />
+    <link data-trunk rel="rust" data-wasm-opt="z" />
+  </head>
+  <body></body>
+</html>

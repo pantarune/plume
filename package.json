@@ -1,0 +1,14 @@
+{
+  "name": "plume-vendor",
+  "private": true,
+  "description": "Bundles M3E web components, the icons Plume uses, and Roboto Flex into vendor/. Only needed if you change web/m3e.js.",
+  "scripts": {
+    "vendor": "esbuild web/m3e.js --bundle --minify --format=esm --outfile=vendor/m3e.js && esbuild web/fonts.css --bundle --minify --loader:.woff2=file --asset-names=[name] --outfile=vendor/fonts.css"
+  },
+  "devDependencies": {
+    "@fontsource-variable/roboto-flex": "*",
+    "@m3e/icons": "2.14.1",
+    "@m3e/web": "2.14.1",
+    "esbuild": "*"
+  }
+}
