@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <!-- Trunk fills this with --public-url so assets resolve under a sub-path (GitHub Pages). -->
+    <base href="/plume/" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Plume</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='46' fill='%236750a4'/></svg>" />
+
+    <!-- Vendored M3E components + icons + Roboto Flex (rebuild with `npm run vendor`) -->
+    
+    <link rel="stylesheet" href="vendor/fonts.css" />
+    <script type="module" src="vendor/m3e.js"></script>
+
+    <link rel="stylesheet" href="/plume/style-451da3dceec5514d.css" integrity="sha384-hp3vQLeRE+n+JpXnVCQ2zOjxMdfXkWET2qcKOqx8tDx75BwrVvuaXviGKN6q806U"/>
+    
+<script type="module">
+import init, * as bindings from '/plume/plume-bb54e6104a645a53.js';
+
+const wasm = await init({ module_or_path: '/plume/plume-4f7e6947a535af27_bg.wasm' });
+
+
+window.wasmBindings = bindings;
+
+
+dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
+
+</script>
+  <link rel="modulepreload" href="/plume/plume-bb54e6104a645a53.js" crossorigin="anonymous" integrity="sha384-aiqd1IBgoRjwNyWlSp5DiDFGjkf/FesrfEwJ8YdjA8JCgJyNYuSqqG/+HrUkwuy1"><link rel="preload" href="/plume/plume-4f7e6947a535af27_bg.wasm" crossorigin="anonymous" integrity="sha384-NNx0o/j3wUobdCxPmzZYChRwKg7XPayngp/4Dk6/oJXilO8JgvFcKTFk5cxruUSt" as="fetch" type="application/wasm"></head>
+  <body></body>
+</html>
